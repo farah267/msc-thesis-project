@@ -1,0 +1,219 @@
+
+---
+title: "03 — per-dataset qc: GSE166635 (chen et al. 2022)"
+author: "Farah"
+date: today
+execute-dir: project
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    embed-resources: true
+---
+ 
+-   **dataset:** GSE166635 — 10x genomics scrna-seq of primary liver cancer
+-   **cohort:** 2 hcc samples (HCC1 = tumour-adjacent normal, HCC2 = tumour)
+-   **platform:** 10x genomics
+-   **raw size:** \~25,000 cells across 2 samples
+-   **purpose:** load both samples, merge, qc independently before joining with other datasets in script 04
+ 
+# paths
+ 
+```{r}
+#| label: paths
+ 
+library(tidyverse)
+library(here)
+ 
+dir_data        <- here("read", "GSE166635")
+dir_checkpoints <- here("write", "checkpoints")
+dir_figs        <- here("write", "figures", "03-qc-gse166635")
+dir_tables      <- here("write", "tables", "03-qc-gse166635")
+ 
+walk(
+  c(dir_checkpoints, dir_figs, dir_tables),
+  \(d) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+)
+```
+ 
+## install packages
+ 
+```{r}
+#| label: install-packages
+#| eval: false
+ 
+pak::pkg_install(c(
+  "tidyverse", "here", "Seurat", "patchwork", "knitr"
+))
+```
+ 
+------------------------------------------------------------------------
+ 
+# load data
+ 
+-   two samples: HCC1 (tumour-adjacent) and HCC2 (tumour), each as standard 10x triplets
+-   `Read10X()` reads each sample's barcodes/features/matrix directly
+-   both samples merged into one seurat object with sample labels
+ 
+```{r}
+#| label: load-data
+ 
+library(tidyverse)
+library(Seurat)
+ 
+if (Sys.info()[["sysname"]] == "Darwin") {
+  try(mem.maxVSize(vsize = Inf), silent = TRUE)
+}
+ 
+hcc1 <- Read10X(data.dir = file.path(dir_data, "HCC1"))
+hcc2 <- Read10X(data.dir = file.path(dir_data, "HCC2"))
+ 
+cat("HCC1 — genes:", nrow(hcc1), "| cells:", ncol(hcc1), "\n")
+cat("HCC2 — genes:", nrow(hcc2), "| cells:", ncol(hcc2), "\n")
+ 
+seu_hcc1 <- CreateSeuratObject(counts = hcc1, project = "HCC1",
+                                min.cells = 3, min.features = 200)
+seu_hcc2 <- CreateSeuratObject(counts = hcc2, project = "HCC2",
+                                min.cells = 3, min.features = 200)
+rm(hcc1, hcc2); gc()
+ 
+seu_hcc1$sample <- "HCC1_adjacent"
+seu_hcc2$sample <- "HCC2_tumour"
+ 
+seu <- merge(seu_hcc1, y = seu_hcc2,
+             add.cell.ids = c("HCC1", "HCC2"),
+             project = "GSE166635")
+rm(seu_hcc1, seu_hcc2); gc()
+ 
+seu$dataset <- "GSE166635"
+ 
+cat("merged:", ncol(seu), "cells,", nrow(seu), "genes\n")
+ 
+write_rds(seu, file.path(dir_checkpoints, "03-seu-raw.rds"))
+cat("saved: 03-seu-raw.rds\n")
+ 
+seu
+```
+ 
+------------------------------------------------------------------------
+ 
+# qc — histogram-based thresholds
+ 
+-   same approach as scripts 01 and 02: plot distributions, set conservative thresholds
+-   red dashed lines show where the cuts are
+ 
+```{r}
+#| label: qc-histograms
+ 
+library(tidyverse)
+library(Seurat)
+library(patchwork)
+ 
+seu <- read_rds(file.path(dir_checkpoints, "03-seu-raw.rds"))
+ 
+seu <- PercentageFeatureSet(seu, pattern = "^MT-", col.name = "percent.mt")
+ 
+# - thresholds (adjust after inspecting histograms)
+min_genes  <- 200
+max_genes  <- 6000
+min_counts <- 500
+max_mito   <- 25
+ 
+meta_df <- seu@meta.data |> as_tibble()
+ 
+p_genes <- meta_df |>
+  ggplot(aes(x = nFeature_RNA)) +
+  geom_histogram(bins = 100, fill = "#3498db", alpha = 0.8) +
+  geom_vline(xintercept = min_genes, linetype = "dashed", colour = "red") +
+  geom_vline(xintercept = max_genes, linetype = "dashed", colour = "red") +
+  labs(title = "genes detected per cell",
+       x = "number of genes", y = "number of cells") +
+  theme_classic(base_size = 12)
+ 
+p_counts <- meta_df |>
+  ggplot(aes(x = nCount_RNA)) +
+  geom_histogram(bins = 100, fill = "#2ecc71", alpha = 0.8) +
+  geom_vline(xintercept = min_counts, linetype = "dashed", colour = "red") +
+  labs(title = "library size per cell (UMIs)",
+       x = "total UMIs", y = "number of cells") +
+  theme_classic(base_size = 12)
+ 
+p_mito <- meta_df |>
+  ggplot(aes(x = percent.mt)) +
+  geom_histogram(bins = 100, fill = "#e74c3c", alpha = 0.8) +
+  geom_vline(xintercept = max_mito, linetype = "dashed", colour = "red") +
+  labs(title = "mitochondrial % per cell",
+       x = "% mitochondrial reads", y = "number of cells") +
+  theme_classic(base_size = 12)
+ 
+p_qc <- p_genes / p_counts / p_mito
+p_qc
+ 
+ggsave(file.path(dir_figs, "03-qc-histograms.pdf"), p_qc,
+       width = 8, height = 10)
+```
+ 
+------------------------------------------------------------------------
+ 
+# apply qc filters
+ 
+```{r}
+#| label: apply-qc
+ 
+seu$qc_pass <- seu$nFeature_RNA >= min_genes &
+               seu$nFeature_RNA <= max_genes &
+               seu$nCount_RNA   >= min_counts &
+               seu$percent.mt   <= max_mito
+ 
+n_total <- ncol(seu)
+n_pass  <- sum(seu$qc_pass)
+n_fail  <- n_total - n_pass
+pct     <- round(n_pass / n_total * 100, 1)
+ 
+cat("total cells:", n_total, "\n")
+cat("pass qc:", n_pass, "(", pct, "%)\n")
+cat("fail qc:", n_fail, "(", round(100 - pct, 1), "%)\n")
+ 
+if (pct < 80) {
+  warning("retaining less than 80% of cells — consider relaxing thresholds")
+}
+ 
+seu <- subset(seu, subset = qc_pass == TRUE)
+ 
+write_rds(seu, file.path(dir_checkpoints, "03-seu-qc.rds"))
+cat("saved: 03-seu-qc.rds — ready for merging\n")
+```
+ 
+------------------------------------------------------------------------
+ 
+# qc summary
+ 
+```{r}
+#| label: qc-summary
+ 
+library(knitr)
+ 
+tribble(
+  ~metric,          ~threshold,
+  "min genes",      min_genes,
+  "max genes",      max_genes,
+  "min UMIs",       min_counts,
+  "max mito %",     max_mito,
+  "cells before",   n_total,
+  "cells after",    n_pass,
+  "% retained",     pct
+) |>
+  kable(caption = "qc thresholds and cell retention (GSE166635)")
+```
+ 
+------------------------------------------------------------------------
+ 
+# session info
+ 
+```{r}
+#| label: session-info
+ 
+sessionInfo()
+```
+ 

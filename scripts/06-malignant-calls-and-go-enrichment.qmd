@@ -1,0 +1,167 @@
+ · QMD
+---
+title: "06 — assemble malignant calls (Figure 3A, Figure 5B) and GO enrichment (Supplementary)"
+author: "Farah"
+date: today
+execute-dir: project
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    embed-resources: true
+---
+ 
+-   **input:** `04-merged-annotated.rds` (from script 04) and the per-group CopyKAT output folders under `write/copykat/<group>/` (from script 05b); the GO section separately reads `04-all-markers.csv` (from script 04)
+-   **what this does:** two independent tasks in one file — a malignant-call assembly step and a GO enrichment step. Each section loads its own libraries and reads its own files from disk, so either one can be run on its own without running the other first.
+-   **on figure numbering:** the malignant/normal UMAP below is Figure 3, panel A (panel B is the cell-type UMAP from script 04, panel C is that same UMAP split by dataset, also from script 04). Figure 5 panel A is the cell-type composition chart from script 04; panel B, the malignant proportion chart, is generated here since it depends on the CopyKAT calls this script assembles.
+-   colours reuse the same `cell_colours` / `dataset_colours` / malignant-call palette as script 04, so every figure in the thesis stays visually consistent.
+ 
+------------------------------------------------------------------------
+ 
+# Section A — assemble CopyKAT malignant calls (Figure 3A, Figure 5B)
+ 
+-   uses `04-merged-annotated.rds`, not `05-seu-cnvgroups.rds`, because the CNV grouping checkpoint was only built to supply raw counts to CopyKAT and doesn't carry the PCA/Harmony/UMAP reductions needed for plotting
+-   GSE156625 is a known exception: CopyKAT couldn't confidently call malignancy for that dataset (0 aneuploid cells out of 70,955), most likely because of low gene-detection depth in that deposited dataset (see Limitations). Its cells still get labelled diploid/not.defined by CopyKAT's own output and stay in the atlas, just treated as inconclusive rather than genuinely malignant-cell-free in the write-up.
+ 
+```{r}
+#| label: assemble-malignant-calls
+ 
+library(Seurat)
+library(here)
+library(readr)
+library(dplyr)
+library(ggplot2)
+ 
+dir_checkpoints <- here("write", "checkpoints")
+dir_figs        <- here("write", "figures", "06-malignant-calls")
+dir.create(dir_figs, recursive = TRUE, showWarnings = FALSE)
+ 
+cell_colours <- c(
+  "T_cells"           = "#E41A1C",
+  "Hepatocytes"       = "#377EB8",
+  "NK_cell"           = "#4DAF4A",
+  "Macrophage"        = "#FF7F00",
+  "Endothelial_cells" = "#984EA3",
+  "Monocyte"          = "#A65628",
+  "B_cell"            = "#F781BF",
+  "DC"                = "#FFFF33",
+  "Tissue_stem_cells" = "#66C2A5",
+  "Epithelial_cells"  = "#E78AC3",
+  "Other"             = "#999999"
+)
+ 
+malignant_colours <- c(
+  "aneuploid"   = "#800000",
+  "diploid"     = "#000080",
+  "not.defined" = "#4D4D4D"
+)
+ 
+seu04 <- read_rds(file.path(dir_checkpoints, "04-merged-annotated.rds"))
+ 
+# 12 CopyKAT groups — one per patient for GSE149614 (HCC01-10), plus one each
+# for GSE156625/GSE166635, which don't carry patient-level IDs
+CNV_GROUPS <- c("HCC01", "HCC02", "HCC03", "HCC04", "HCC05", "HCC06", "HCC07",
+                "HCC08", "HCC09", "HCC10", "GSE156625", "GSE166635")
+ 
+all_preds <- bind_rows(lapply(CNV_GROUPS, function(g) {
+  read.delim(here("write", "copykat", g, paste0(g, "_copykat_prediction.txt")))
+}))
+ 
+# match() lines the CopyKAT predictions up against the atlas by cell barcode;
+# anything CopyKAT wasn't run on (endothelial cells, "Other", etc.) is left NA
+seu04$malignant_call <- NA_character_
+seu04$malignant_call[match(all_preds$cell.names, colnames(seu04))] <- all_preds$copykat.pred
+ 
+cat("malignant call breakdown:\n")
+print(table(seu04$malignant_call, useNA = "ifany"))
+ 
+# drop scale.data before saving — same disk-quota fix as the earlier
+# checkpoints, but keep the reductions needed for plotting
+seu04_diet <- DietSeurat(seu04, dimreducs = c("harmony", "umap.harmony"))
+write_rds(seu04_diet, file.path(dir_checkpoints, "06-seu-malignant.rds"))
+cat("saved: 06-seu-malignant.rds\n")
+ 
+# --- Figure 3, panel A: malignant vs normal UMAP ---------------------------
+p_malignant <- DimPlot(seu04_diet, group.by = "malignant_call",
+                        reduction = "umap.harmony", raster = FALSE) +
+  scale_color_manual(
+    values  = malignant_colours,
+    na.value = "#006666",
+    name    = "CopyKAT call"
+  ) +
+  labs(title = "Malignant vs normal cell calls (CopyKAT)") +
+  theme_classic(base_size = 12)
+ 
+ggsave(file.path(dir_figs, "06-umap-malignant-fig3a.pdf"), plot = p_malignant,
+       device = cairo_pdf, width = 8, height = 6)
+cat("saved: 06-umap-malignant-fig3a.pdf (Figure 3, panel A)\n")
+ 
+# --- Figure 5, panel B: malignant proportion by dataset --------------------
+# excludes cells CopyKAT wasn't run on (NA) so the percentages are out of
+# resolved calls only, matching how this is described in the Results text
+malignant_prop_df <- seu04_diet@meta.data |>
+  filter(!is.na(malignant_call)) |>
+  count(dataset, malignant_call) |>
+  group_by(dataset) |>
+  mutate(pct = n / sum(n) * 100) |>
+  ungroup()
+ 
+p_malignant_prop <- ggplot(malignant_prop_df, aes(x = dataset, y = pct, fill = malignant_call)) +
+  geom_col(position = "stack") +
+  scale_fill_manual(values = malignant_colours, name = "CopyKAT call") +
+  labs(title = "Malignant cell proportion by dataset",
+       x = NULL, y = "percentage of resolved calls") +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ 
+ggsave(file.path(dir_figs, "06-malignant-proportion-fig5b.pdf"), plot = p_malignant_prop,
+       device = cairo_pdf, width = 8, height = 6)
+cat("saved: 06-malignant-proportion-fig5b.pdf (Figure 5, panel B)\n")
+ 
+rm(seu04, seu04_diet); gc()
+```
+ 
+------------------------------------------------------------------------
+ 
+# Section B — GO enrichment by cell type (Supplementary Figure 1)
+ 
+-   one bar plot per cell type, but only for cell types with at least 10 significant markers (BH-adjusted p < 0.05) — below that the enrichment result isn't meaningful, so those are just skipped rather than plotted anyway
+ 
+```{r}
+#| label: go-enrichment
+ 
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(dplyr)
+library(here)
+ 
+dir_figs_go <- here("write", "figures", "06-go-enrichment")
+dir.create(dir_figs_go, recursive = TRUE, showWarnings = FALSE)
+ 
+markers <- read.csv(here("write", "tables", "04-merge-workflow", "04-all-markers.csv"))
+ 
+cell_types <- unique(markers$cluster)
+ 
+for (ct in cell_types) {
+  genes <- markers |> filter(cluster == ct, p_val_adj < 0.05) |> pull(gene)
+  if (length(genes) < 10) next
+ 
+  # wrapped in tryCatch since enrichGO can fail outright for a cell type with
+  # very few/odd genes rather than just returning an empty result
+  ego <- tryCatch(
+    enrichGO(gene = genes, OrgDb = org.Hs.eg.db, keyType = "SYMBOL",
+             ont = "BP", pAdjustMethod = "BH", qvalueCutoff = 0.05),
+    error = function(e) NULL
+  )
+ 
+  if (is.null(ego) || nrow(ego) == 0) next
+ 
+  pdf(file.path(dir_figs_go, paste0("06-go-", gsub(" ", "_", ct), ".pdf")),
+      width = 10, height = 6)
+  print(barplot(ego, showCategory = 10, title = paste("GO BP:", ct)))
+  dev.off()
+  cat("done:", ct, "\n")
+}
+cat("all GO plots done\n")
+```

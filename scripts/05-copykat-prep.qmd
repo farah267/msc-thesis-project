@@ -1,0 +1,112 @@
+---
+title: "05 — cancer cell identification: CopyKAT prep"
+author: "Farah"
+date: today
+execute-dir: project
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    embed-resources: true
+---
+ 
+- **input:** `04-merged-annotated.rds`
+- **what this does:** defines per-cell groups for CopyKAT — one group per
+  GSE149614 patient (patient-level ID available), plus one pooled group each
+  for GSE156625 and GSE166635 (no patient-level ID in this metadata) — and
+  flags reference (immune) vs observation (candidate malignant) cells per group
+- **note on bluebear:** the actual CopyKAT run (next step, 05b) is a plain `.R`
+  script run 12x in parallel via a SLURM array job (`submit_copykat.sh`), not
+  a Quarto doc — too compute-heavy per group to run interactively or serially
+  in one session
+ 
+# paths and libraries
+ 
+```{r}
+#| label: paths
+ 
+library(tidyverse)
+library(Seurat)
+library(here)
+ 
+dir_checkpoints <- here("write", "checkpoints")
+dir_tables      <- here("write", "tables", "05-infercnv-prep")
+ 
+dir.create(dir_tables, recursive = TRUE, showWarnings = FALSE)
+```
+ 
+------------------------------------------------------------------------
+ 
+# define cnv groups and roles
+ 
+- patient-level grouping for GSE149614 (10 patients); dataset-level pooling
+  for GSE156625/GSE166635 since they carry no patient ID
+- reference = immune lineages (reliably diploid); observation = candidate
+  malignant pool — includes Epithelial_cells/Tissue_stem_cells alongside
+  Hepatocytes since malignant hepatocytes often drift enough from the
+  healthy SingleR reference to be miscalled as generic epithelial/stem-like
+ 
+```{r}
+#| label: define-groups
+ 
+seu <- read_rds(file.path(dir_checkpoints, "04-merged-annotated.rds"))
+ 
+seu$cnv_group <- ifelse(!is.na(seu$patient), as.character(seu$patient), as.character(seu$dataset))
+ 
+ref_types <- c("T_cells", "NK_cell", "Macrophage", "Monocyte", "B_cell", "DC")
+obs_types <- c("Hepatocytes", "Epithelial_cells", "Tissue_stem_cells")
+ 
+seu$cnv_role <- case_when(
+  seu$cell_type %in% ref_types ~ "reference",
+  seu$cell_type %in% obs_types ~ "observation",
+  TRUE ~ NA_character_
+)
+ 
+cat("cells assigned a cnv role:", sum(!is.na(seu$cnv_role)), "of", ncol(seu), "\n")
+```
+ 
+------------------------------------------------------------------------
+ 
+# group summary and reference-size check
+ 
+- floor of 50 reference cells is a practical minimum for a usable diploid
+  baseline; groups below this borrow immune cells from their wider dataset
+ 
+```{r}
+#| label: group-summary
+ 
+MIN_REF <- 50
+ 
+group_summary <- seu@meta.data |>
+  filter(!is.na(cnv_role)) |>
+  count(cnv_group, cnv_role) |>
+  pivot_wider(names_from = cnv_role, values_from = n, values_fill = 0) |>
+  mutate(ref_source = if_else(reference < MIN_REF, "dataset_pool", "within_group"))
+ 
+print(group_summary)
+ 
+write_csv(group_summary, file.path(dir_tables, "05-infercnv-group-summary.csv"))
+cat("saved: 05-infercnv-group-summary.csv\n")
+```
+ 
+------------------------------------------------------------------------
+ 
+# save object with cnv groups
+ 
+```{r}
+#| label: save-checkpoint
+ 
+write_rds(seu, file.path(dir_checkpoints, "05-seu-cnvgroups.rds"))
+cat("saved: 05-seu-cnvgroups.rds\n")
+```
+ 
+------------------------------------------------------------------------
+ 
+# session info
+ 
+```{r}
+#| label: session-info
+ 
+sessionInfo()
+```

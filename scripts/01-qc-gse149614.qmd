@@ -1,0 +1,252 @@
+---
+title: "01 — per-dataset qc: GSE149614 (lu et al. 2022)"
+author: "Farah"
+date: today
+execute-dir: project
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    embed-resources: true
+---
+
+-   **dataset:** GSE149614 — lu et al. (2022) *nature communications*
+-   **paper:** "a single-cell atlas of the multicellular ecosystem of primary and metastatic hepatocellular carcinoma"
+-   **cohort:** 10 hcc patients, 4 tissue sites (primary tumour, pvtt, metastatic lymph node, non-tumour liver)
+-   **platform:** 10x genomics
+-   **raw size:** \~25,711 genes × \~71,915 cells
+-   **purpose:** load and qc independently before merging in script 04
+
+# paths
+
+```{r}
+#| label: paths
+ 
+library(tidyverse)
+library(here)
+ 
+dir_data        <- here("read", "GSE149614")
+dir_checkpoints <- here("write", "checkpoints")
+dir_figs        <- here("write", "figures", "01-qc-gse149614")
+dir_tables      <- here("write", "tables", "01-qc-gse149614")
+ 
+walk(
+  c(dir_checkpoints, dir_figs, dir_tables),
+  \(d) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+)
+```
+
+## install packages
+
+-   not run (`eval: false`), just here so I remember what this needs
+
+```{r}
+#| label: install-packages
+#| eval: false
+ 
+pak::pkg_install(c(
+  "tidyverse", "here", "Seurat", "patchwork",
+  "data.table", "R.utils", "Matrix", "knitr"
+))
+```
+
+------------------------------------------------------------------------
+
+# load data
+
+-   GSE149614 ships as one combined gene × cell count matrix — not a 10x triplet
+-   block-wise sparse conversion (2,000 cells/block) keeps memory under 16 gb
+-   metadata attached via `AddMetaData()` after object creation to avoid seurat v5 errors
+-   cell barcodes re-mapped by positional index (count matrix had numeric headers)
+
+```{r}
+#| label: load-data
+ 
+library(tidyverse)
+library(Seurat)
+library(data.table)
+library(Matrix)
+ 
+# mac only, R's vector memory cap chokes on a matrix this size otherwise
+if (Sys.info()[["sysname"]] == "Darwin") {
+  try(mem.maxVSize(vsize = Inf), silent = TRUE)
+}
+ 
+count_file <- file.path(dir_data, "GSE149614_count.txt.gz")
+meta_file  <- file.path(dir_data, "GSE149614_metadata.txt.gz")
+ 
+stopifnot(
+  "count file not found in read/GSE149614/" = file.exists(count_file),
+  "metadata file not found in read/GSE149614/" = file.exists(meta_file)
+)
+ 
+dt <- fread(count_file, header = TRUE, showProgress = TRUE)
+ 
+gene_ids   <- make.unique(as.character(dt[[1]]))
+cell_names <- names(dt)[-1]
+data_cols  <- 2:ncol(dt)
+ 
+cat("genes:", length(gene_ids), "| cells:", length(cell_names), "\n")
+ 
+# doing this in blocks of 2000 cols, converting the whole ~72k-column thing
+# to sparse in one shot runs out of memory
+blocks     <- split(data_cols, ceiling(seq_along(data_cols) / 2000))
+counts_mat <- do.call(cbind, lapply(blocks, function(j) {
+  as(as.matrix(dt[, .SD, .SDcols = j]), "CsparseMatrix")
+}))
+rownames(counts_mat) <- gene_ids
+colnames(counts_mat) <- make.unique(cell_names)
+rm(dt); gc()
+ 
+seu <- CreateSeuratObject(
+  counts       = counts_mat,
+  project      = "GSE149614",
+  min.cells    = 3,
+  min.features = 200
+)
+rm(counts_mat); gc()
+ 
+# metadata rows line up with the count matrix by POSITION not by barcode —
+# the "cell names" in the count file are just index numbers, so convert
+# those back to row numbers to pull the right metadata row for each cell
+meta <- read.delim(meta_file, row.names = 1, check.names = FALSE)
+suffixes <- sub("^0\\.?", "", colnames(seu))
+suffixes[suffixes == ""] <- "0"
+positions <- as.integer(suffixes) + 1
+matched_meta <- meta[positions, , drop = FALSE]
+rownames(matched_meta) <- colnames(seu)
+ 
+# adding metadata after the object exists, not at CreateSeuratObject() —
+# passing it in at creation kept silently misaligning in seurat v5
+seu <- AddMetaData(seu, matched_meta)
+ 
+seu$dataset <- "GSE149614"
+ 
+write_rds(seu, file.path(dir_checkpoints, "01-seu-raw.rds"))
+cat("saved: 01-seu-raw.rds\n")
+ 
+seu
+```
+
+------------------------------------------------------------------------
+
+# qc — histogram-based thresholds
+
+-   plot distributions of each qc metric to visualise where the data sits
+-   set conservative thresholds based on the histograms
+-   dashed red lines show where the cuts are
+-   same thresholds as scripts 02 and 03 for comparability across datasets
+
+```{r}
+#| label: qc-histograms
+ 
+library(tidyverse)
+library(Seurat)
+library(patchwork)
+ 
+seu <- read_rds(file.path(dir_checkpoints, "01-seu-raw.rds"))
+ 
+seu <- PercentageFeatureSet(seu, pattern = "^MT-", col.name = "percent.mt")
+ 
+min_genes  <- 200
+max_genes  <- 6000
+min_counts <- 500
+max_mito   <- 25
+ 
+meta_df <- seu@meta.data |> as_tibble()
+ 
+p_genes <- meta_df |>
+  ggplot(aes(x = nFeature_RNA)) +
+  geom_histogram(bins = 100, fill = "#3498db", alpha = 0.8) +
+  geom_vline(xintercept = min_genes, linetype = "dashed", colour = "red") +
+  geom_vline(xintercept = max_genes, linetype = "dashed", colour = "red") +
+  labs(title = "genes detected per cell",
+       x = "number of genes", y = "number of cells") +
+  theme_classic(base_size = 12)
+ 
+p_counts <- meta_df |>
+  ggplot(aes(x = nCount_RNA)) +
+  geom_histogram(bins = 100, fill = "#2ecc71", alpha = 0.8) +
+  geom_vline(xintercept = min_counts, linetype = "dashed", colour = "red") +
+  labs(title = "library size per cell (UMIs)",
+       x = "total UMIs", y = "number of cells") +
+  theme_classic(base_size = 12)
+ 
+p_mito <- meta_df |>
+  ggplot(aes(x = percent.mt)) +
+  geom_histogram(bins = 100, fill = "#e74c3c", alpha = 0.8) +
+  geom_vline(xintercept = max_mito, linetype = "dashed", colour = "red") +
+  labs(title = "mitochondrial % per cell",
+       x = "% mitochondrial reads", y = "number of cells") +
+  theme_classic(base_size = 12)
+ 
+p_qc <- p_genes / p_counts / p_mito
+p_qc
+ 
+ggsave(file.path(dir_figs, "01-qc-histograms.pdf"), p_qc,
+       width = 8, height = 10)
+```
+
+------------------------------------------------------------------------
+
+# apply qc filters
+
+```{r}
+#| label: apply-qc
+ 
+seu$qc_pass <- seu$nFeature_RNA >= min_genes &
+               seu$nFeature_RNA <= max_genes &
+               seu$nCount_RNA   >= min_counts &
+               seu$percent.mt   <= max_mito
+ 
+n_total <- ncol(seu)
+n_pass  <- sum(seu$qc_pass)
+n_fail  <- n_total - n_pass
+pct     <- round(n_pass / n_total * 100, 1)
+ 
+cat("total cells:", n_total, "\n")
+cat("pass qc:", n_pass, "(", pct, "%)\n")
+cat("fail qc:", n_fail, "(", round(100 - pct, 1), "%)\n")
+ 
+if (pct < 80) {
+  warning("retaining less than 80% of cells — consider relaxing thresholds")
+}
+ 
+seu <- subset(seu, subset = qc_pass == TRUE)
+ 
+write_rds(seu, file.path(dir_checkpoints, "01-seu-qc.rds"))
+cat("saved: 01-seu-qc.rds — ready for merging\n")
+```
+
+------------------------------------------------------------------------
+
+# qc summary
+
+```{r}
+#| label: qc-summary
+ 
+library(knitr)
+ 
+tribble(
+  ~metric,          ~threshold,
+  "min genes",      min_genes,
+  "max genes",      max_genes,
+  "min UMIs",       min_counts,
+  "max mito %",     max_mito,
+  "cells before",   n_total,
+  "cells after",    n_pass,
+  "% retained",     pct
+) |>
+  kable(caption = "qc thresholds and cell retention (GSE149614)")
+```
+
+------------------------------------------------------------------------
+
+# session info
+
+```{r}
+#| label: session-info
+ 
+sessionInfo()
+```

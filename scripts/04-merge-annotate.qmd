@@ -1,0 +1,660 @@
+---
+title: "04 — merge and joint standard workflow"
+author: "Farah"
+date: today
+execute-dir: project
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    embed-resources: true
+---
+
+-   **input:** qc'd objects from scripts 01, 02, and 03
+-   **what this does:** merge all three datasets, split layers by dataset, run the standard seurat workflow independently per layer, perform harmony batch correction, cluster at multiple resolutions, annotate cell types with singleR, group biologically implausible labels, and generate the figures for this stage of the pipeline
+-   **clustering approach:** louvain clustering tested at resolutions 0.1, 0.3, 0.5 — resolution selected based on biological interpretability, not just cluster count
+-   **annotation approach:** singleR with hpca reference; biologically implausible labels (brain, bone, cartilage, iPSC types) grouped into "other" based on published hcc atlas literature
+-   **on bluebear:** ggplot figures go through `ggsave()` with `device = cairo_pdf`, since the compute nodes don't have a screen attached and the default graphics device needs one. The one heatmap in this script uses pheatmap instead of `DoHeatmap()`, which writes its own pdf directly through its `filename` argument rather than going through `ggsave()`.
+-   **figure numbering:** comments below say which thesis figure each plot corresponds to. Two things that used to live in this script don't anymore: the violin plot (dropped — it only repeats 6 of the 21 genes the dot plot already shows) and the PCA elbow/multi-resolution plots (kept, but they're Supplementary Figures 2 and 3, not part of the 9 main figures). Figure 3 panel A (the CopyKAT malignant call) and Figure 5 panel B (malignant proportion) come from script 06, after CopyKAT has actually run — this script only produces panels B and C of Figure 3, and panel A of Figure 5.
+
+# paths and libraries
+
+```{r}
+#| label: paths
+ 
+library(tidyverse)
+library(Seurat)
+library(patchwork)
+library(pheatmap)
+library(here)
+ 
+dir_checkpoints <- here("write", "checkpoints")
+dir_figs        <- here("write", "figures", "04-merge-workflow")
+dir_tables      <- here("write", "tables", "04-merge-workflow")
+ 
+# here() gives paths relative to the project root regardless of which folder
+# the script is actually run from, and dir.create() just makes sure the
+# output folders exist before anything tries to write into them
+walk(
+  c(dir_figs, dir_tables),
+  \(d) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+)
+ 
+# colour palette used for every cell-type plot in this script (and reused in
+# script 06 so the CopyKAT/malignant figures match) — picked for contrast on
+# a projector, not just on a laptop screen
+# 11 colours total: the 10 major cell types plus "other"
+cell_colours <- c(
+  "T_cells"           = "#E41A1C",   # red
+  "Hepatocytes"       = "#377EB8",   # blue
+  "NK_cell"           = "#4DAF4A",   # green
+  "Macrophage"        = "#FF7F00",   # orange
+  "Endothelial_cells" = "#984EA3",   # purple
+  "Monocyte"          = "#A65628",   # brown
+  "B_cell"            = "#F781BF",   # pink
+  "DC"                = "#FFFF33",   # yellow
+  "Tissue_stem_cells" = "#66C2A5",   # teal
+  "Epithelial_cells"  = "#E78AC3",   # magenta
+  "Other"             = "#999999"    # grey
+)
+```
+
+## install packages
+
+-   not executed automatically (`eval: false`) — this chunk is just here so anyone cloning the repo (including future me) knows what to install before running the rest of the script
+
+```{r}
+#| label: install-packages
+#| eval: false
+ 
+install.packages(c("tidyverse", "here", "Seurat", "patchwork", "harmony", "pheatmap"))
+ 
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+BiocManager::install(c("SingleR", "SummarizedExperiment", "ExperimentHub"))
+```
+
+------------------------------------------------------------------------
+
+# merge all datasets
+
+-   loads the three per-dataset QC checkpoints and combines them into one Seurat object
+-   `add.cell.ids` prefixes every barcode with its dataset of origin (lu\_, sharma\_, chen\_) so cells with the same raw barcode from different studies don't collide once merged
+
+```{r}
+#| label: merge-datasets
+ 
+seu_lu <- read_rds(file.path(dir_checkpoints, "01-seu-qc.rds"))
+seu_sh <- read_rds(file.path(dir_checkpoints, "02-seu-qc.rds"))
+seu_ch <- read_rds(file.path(dir_checkpoints, "03-seu-qc.rds"))
+ 
+cat("GSE149614 (lu):", ncol(seu_lu), "cells\n")
+cat("GSE156625 (sharma):", ncol(seu_sh), "cells\n")
+cat("GSE166635 (chen):", ncol(seu_ch), "cells\n")
+ 
+seu <- merge(
+  seu_lu,
+  y            = list(seu_sh, seu_ch),
+  add.cell.ids = c("lu", "sharma", "chen"),
+  project      = "hcc-atlas"
+)
+ 
+# don't need the individual objects hanging around once they're merged —
+# these are big, so free the memory straight away
+rm(seu_lu, seu_sh, seu_ch); gc()
+ 
+cat("merged:", ncol(seu), "cells,", nrow(seu), "genes\n")
+table(seu$dataset)
+```
+
+------------------------------------------------------------------------
+
+# split layers by dataset
+
+-   Seurat v5 stores each assay as a set of "layers" rather than one matrix
+-   splitting the RNA assay by dataset keeps each study's counts in its own layer, so normalisation/scaling below happens per-dataset instead of pooling raw counts across studies before batch correction has had a chance to run
+
+```{r}
+#| label: split-layers
+ 
+seu[["RNA"]] <- JoinLayers(seu[["RNA"]])
+seu[["RNA"]] <- split(seu[["RNA"]], f = seu$dataset)
+seu
+```
+
+------------------------------------------------------------------------
+
+# standard seurat workflow (per-layer)
+
+-   because the RNA assay is split, these steps run independently within each dataset's layer, then get combined during Harmony integration further down
+
+```{r}
+#| label: standard-workflow
+ 
+seu <- NormalizeData(seu)
+seu <- FindVariableFeatures(seu, nfeatures = 2000)
+seu <- ScaleData(seu)
+seu <- RunPCA(seu, npcs = 50, verbose = FALSE)
+cat("pca done\n")
+```
+
+------------------------------------------------------------------------
+
+# elbow plot (Supplementary Figure 2)
+
+-   just used to pick how many PCs to carry forward — the curve flattens out around PC 30, so that's what gets used everywhere downstream
+
+```{r}
+#| label: elbow-plot
+ 
+p_elbow <- ElbowPlot(seu, ndims = 50) +
+  labs(title = "PCA elbow plot",
+       x = "principal component", y = "standard deviation") +
+  geom_vline(xintercept = 30, linetype = "dashed", colour = "red") +
+  annotate("text", x = 32, y = max(Stdev(seu, reduction = "pca")) * 0.8,
+           label = "30 PCs used", hjust = 0, size = 3.5) +
+  theme_classic(base_size = 12)
+ 
+ggsave(file.path(dir_figs, "04-elbow-plot.pdf"), p_elbow,
+       width = 7, height = 5, device = cairo_pdf)
+cat("saved: 04-elbow-plot.pdf\n")
+```
+
+------------------------------------------------------------------------
+
+# unintegrated umap
+
+-   this is the "before" half of the integration comparison figure below — clustering and UMAP run on the raw PCA space, with no batch correction applied yet, so the dataset-driven separation is still visible
+
+```{r}
+#| label: umap-unintegrated
+ 
+seu <- FindNeighbors(seu, dims = 1:30, reduction = "pca", verbose = FALSE)
+seu <- FindClusters(seu, resolution = 0.5,
+                    cluster.name = "unintegrated_clusters", verbose = FALSE)
+seu <- RunUMAP(seu, dims = 1:30, reduction = "pca",
+               reduction.name = "umap.unintegrated", verbose = FALSE)
+cat("unintegrated umap done\n")
+```
+
+------------------------------------------------------------------------
+
+# harmony integration
+
+-   corrects for the dataset-of-origin batch effect while staying in PCA space, so it doesn't touch the actual expression values, just the embedding used for clustering/UMAP
+-   gc() calls either side because this step is memory-heavy at 170k cells
+
+```{r}
+#| label: harmony-integration
+ 
+library(harmony)
+ 
+gc()
+ 
+seu <- IntegrateLayers(
+  object         = seu,
+  method         = HarmonyIntegration,
+  orig.reduction = "pca",
+  new.reduction  = "harmony",
+  verbose        = FALSE
+)
+ 
+gc()
+cat("harmony done\n")
+```
+
+------------------------------------------------------------------------
+
+# post-integration clustering at multiple resolutions
+
+-   trying 0.1 / 0.3 / 0.5 to see how cluster granularity changes before committing to one
+-   started out testing 0.3/0.5/0.8, which fragmented into 40+ clusters — way more than the number of cell types you'd actually expect in this tissue, so dropped that range in favour of 0.1/0.3/0.5
+-   only resolution 0.3 gets carried forward past this point; the multi-resolution comparison itself is Supplementary Figure 3, generated below just to show the reasoning
+
+```{r}
+#| label: harmony-clustering
+ 
+seu <- FindNeighbors(seu, reduction = "harmony", dims = 1:30, verbose = FALSE)
+ 
+seu <- FindClusters(seu, resolution = 0.1, cluster.name = "harmony_res0.1", verbose = FALSE)
+seu <- FindClusters(seu, resolution = 0.3, cluster.name = "harmony_res0.3", verbose = FALSE)
+seu <- FindClusters(seu, resolution = 0.5, cluster.name = "harmony_res0.5", verbose = FALSE)
+ 
+seu <- RunUMAP(seu, reduction = "harmony", dims = 1:30,
+               reduction.name = "umap.harmony", verbose = FALSE)
+ 
+cat("res 0.1 clusters:", nlevels(seu$harmony_res0.1), "\n")
+cat("res 0.3 clusters:", nlevels(seu$harmony_res0.3), "\n")
+cat("res 0.5 clusters:", nlevels(seu$harmony_res0.5), "\n")
+ 
+# 0.3 resolves the major immune/stromal/malignant compartments without
+# over-fragmenting them, so that's the one used from here on
+seu$harmony_clusters <- seu$harmony_res0.3
+cat("selected resolution 0.3\n")
+```
+
+------------------------------------------------------------------------
+
+# join layers for downstream analysis
+
+-   SingleR, FindAllMarkers, etc. all expect one combined expression matrix, not the per-dataset layers used for the earlier steps, so join them back together here
+
+```{r}
+#| label: join-layers
+ 
+seu <- JoinLayers(seu)
+cat("layers joined\n")
+```
+
+------------------------------------------------------------------------
+
+# cell-type annotation (singleR)
+
+-   HPCA reference pulled via ExperimentHub rather than the celldex package, since celldex wouldn't compile on BlueBEAR
+-   SingleR assigns each cell the label of its best-correlating reference sample, using every gene the two datasets have in common
+
+```{r}
+#| label: singler-annotation
+ 
+library(SingleR)
+library(ExperimentHub)
+library(SummarizedExperiment)
+ 
+eh <- ExperimentHub()
+hpca_counts  <- eh[["EH3492"]]
+hpca_coldata <- eh[["EH3493"]]
+ 
+hpca_ref <- SummarizedExperiment(
+  assays  = list(logcounts = hpca_counts),
+  colData = hpca_coldata
+)
+ 
+cat("reference:", ncol(hpca_ref), "samples,", nrow(hpca_ref), "genes\n")
+ 
+counts_norm <- GetAssayData(seu, layer = "data")
+ 
+overlap <- length(intersect(rownames(counts_norm), rownames(hpca_ref)))
+cat("gene overlap:", overlap, "\n")
+ 
+singler_main <- SingleR(
+  test   = counts_norm,
+  ref    = hpca_ref,
+  labels = hpca_ref$label.main
+)
+ 
+seu$singler_raw <- singler_main$labels
+ 
+cat("raw cell types found:\n")
+print(table(seu$singler_raw))
+```
+
+------------------------------------------------------------------------
+
+# group cell type labels
+
+-   HPCA covers every tissue in the body, not just liver, so a chunk of raw labels are things that plainly shouldn't appear here (neurons, cartilage, bone marrow progenitors, etc.) — these get grouped into "other" rather than kept as their own categories
+-   which labels to keep as real categories is based on what's actually reported in published HCC atlases (Lu et al. 2022, Sharma et al. 2020), not just whichever labels happen to show up
+-   pre-B and pro-B cells are merged into one B_cell label since splitting them out isn't meaningful at this resolution
+
+```{r}
+#| label: group-labels
+ 
+keep_labels <- c(
+  "T_cells", "Hepatocytes", "NK_cell", "Macrophage",
+  "Endothelial_cells", "Monocyte", "B_cell", "DC",
+  "Tissue_stem_cells", "Epithelial_cells"
+)
+ 
+seu$cell_type <- case_when(
+  seu$singler_raw %in% keep_labels ~ seu$singler_raw,
+  seu$singler_raw == "Pre-B_cell_CD34-" ~ "B_cell",
+  seu$singler_raw == "Pro-B_cell_CD34+" ~ "B_cell",
+  TRUE ~ "Other"
+)
+ 
+# fixing the factor level order here so every plot downstream lists/colours
+# the cell types in the same order, instead of alphabetical or whatever
+# order they happened to appear in
+seu$cell_type <- factor(seu$cell_type,
+  levels = c("T_cells", "Hepatocytes", "NK_cell", "Macrophage",
+             "Endothelial_cells", "Monocyte", "B_cell", "DC",
+             "Tissue_stem_cells", "Epithelial_cells", "Other"))
+ 
+cat("grouped cell types:\n")
+print(table(seu$cell_type))
+cat("\n'other' includes:", sum(seu$cell_type == "Other"), "cells from biologically implausible labels\n")
+```
+
+------------------------------------------------------------------------
+
+# integration comparison figure (thesis Figure 2)
+
+-   same dataset colours used consistently across the thesis (matches the legend everywhere else this comes up)
+
+```{r}
+#| label: figure-integration
+ 
+dataset_colours <- c(
+  "GSE149614" = "#E41A1C",
+  "GSE156625" = "#377EB8",
+  "GSE166635" = "#4DAF4A"
+)
+ 
+p_before <- DimPlot(seu, reduction = "umap.unintegrated",
+                    group.by = "dataset", pt.size = 0.3,
+                    cols = dataset_colours,
+                    raster = TRUE, raster.dpi = c(300, 300)) +
+  labs(title = "Before integration") +
+  theme_classic(base_size = 12) +
+  theme(legend.text = element_text(size = 10))
+ 
+p_after <- DimPlot(seu, reduction = "umap.harmony",
+                   group.by = "dataset", pt.size = 0.3,
+                   cols = dataset_colours,
+                   raster = TRUE, raster.dpi = c(300, 300)) +
+  labs(title = "After Harmony integration") +
+  theme_classic(base_size = 12) +
+  theme(legend.text = element_text(size = 10))
+ 
+# patchwork's | operator just puts the two plots side by side
+p_combined <- p_before | p_after
+ 
+ggsave(file.path(dir_figs, "04-integration-before-after.pdf"), p_combined,
+       width = 14, height = 6, device = cairo_pdf)
+cat("saved: 04-integration-before-after.pdf\n")
+```
+
+------------------------------------------------------------------------
+
+# multi-resolution comparison figure (Supplementary Figure 3)
+
+-   shows why 0.3 was picked over 0.1 (too coarse) or 0.5 (starts splitting single cell types into multiple clusters)
+
+```{r}
+#| label: figure-multi-resolution
+ 
+p_res01 <- DimPlot(seu, reduction = "umap.harmony", group.by = "harmony_res0.1",
+                   label = TRUE, repel = TRUE, pt.size = 0.3,
+                   raster = TRUE, raster.dpi = c(300, 300)) +
+  labs(title = "harmony clusters (res 0.1)") +
+  theme_classic(base_size = 12) + theme(legend.position = "none")
+ 
+p_res03 <- DimPlot(seu, reduction = "umap.harmony", group.by = "harmony_res0.3",
+                   label = TRUE, repel = TRUE, pt.size = 0.3,
+                   raster = TRUE, raster.dpi = c(300, 300)) +
+  labs(title = "harmony clusters (res 0.3)") +
+  theme_classic(base_size = 12) + theme(legend.position = "none")
+ 
+p_res05 <- DimPlot(seu, reduction = "umap.harmony", group.by = "harmony_res0.5",
+                   label = TRUE, repel = TRUE, pt.size = 0.3,
+                   raster = TRUE, raster.dpi = c(300, 300)) +
+  labs(title = "harmony clusters (res 0.5)") +
+  theme_classic(base_size = 12) + theme(legend.position = "none")
+ 
+p_multi <- p_res01 | p_res03 | p_res05
+ 
+ggsave(file.path(dir_figs, "04-umap-harmony-multi-resolution.pdf"),
+       p_multi, width = 18, height = 6, device = cairo_pdf)
+cat("saved: 04-umap-harmony-multi-resolution.pdf\n")
+```
+
+------------------------------------------------------------------------
+
+# umap by cell type (thesis Figure 3, panel B)
+
+-   panel A of this figure (the CopyKAT malignant/normal call) doesn't exist yet at this point in the pipeline — that gets added in script 06 once CopyKAT has actually run. Panel C, the same UMAP split by dataset, is generated right below this chunk.
+
+```{r}
+#| label: figure-celltype-umap
+ 
+p_celltype <- DimPlot(seu, reduction = "umap.harmony",
+                      group.by = "cell_type",
+                      cols = cell_colours,
+                      label = TRUE, repel = TRUE, pt.size = 0.3,
+                      raster = TRUE, raster.dpi = c(300, 300)) +
+  labs(title = "UMAP - cell types (after harmony)") +
+  theme_classic(base_size = 12) +
+  theme(legend.text = element_text(size = 9))
+ 
+ggsave(file.path(dir_figs, "04-umap-celltype.pdf"),
+       p_celltype, width = 10, height = 6, device = cairo_pdf)
+cat("saved: 04-umap-celltype.pdf\n")
+```
+
+# umap by cell type, split by dataset (thesis Figure 3, panel C)
+
+-   same UMAP and colours as panel B, just faceted by dataset — shows which studies actually contribute cells to which populations, since that's easy to miss when everything's overlaid on one plot
+
+```{r}
+#| label: figure-celltype-umap-by-dataset
+ 
+p_celltype_split <- DimPlot(seu, reduction = "umap.harmony",
+                            group.by = "cell_type",
+                            split.by = "dataset",
+                            cols = cell_colours,
+                            pt.size = 0.3, ncol = 3,
+                            raster = TRUE, raster.dpi = c(300, 300)) +
+  theme_classic(base_size = 12) +
+  theme(legend.text = element_text(size = 9))
+ 
+ggsave(file.path(dir_figs, "04-umap-celltype-by-dataset.pdf"),
+       p_celltype_split, width = 16, height = 6, device = cairo_pdf)
+cat("saved: 04-umap-celltype-by-dataset.pdf\n")
+```
+
+------------------------------------------------------------------------
+
+# dot plot of canonical markers (thesis Figure 4)
+
+-   this is the sanity check for the SingleR annotation — if these well-known marker genes don't line up with the labels above, the annotation step is wrong regardless of what SingleR says
+
+```{r}
+#| label: figure-dotplot
+ 
+markers <- c(
+  "CD3D", "CD3E", "CD8A", "CD4",
+  "NKG7", "GNLY",
+  "CD68", "CD163", "CD14",
+  "PECAM1", "VWF",
+  "ALB", "APOB",
+  "EPCAM", "KRT19",
+  "COL1A1", "DCN",
+  "FCER1A", "CLEC4C",
+  "MKI67", "TOP2A"
+)
+ 
+# filtering to genes actually present just in case one dataset's gene list
+# doesn't include everything — keeps this from erroring out on a missing gene
+markers_present <- markers[markers %in% rownames(seu)]
+Idents(seu) <- "cell_type"
+ 
+p_dot <- DotPlot(seu, features = markers_present) +
+  coord_flip() +
+  labs(title = "canonical marker expression by cell type") +
+  theme_classic(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ 
+ggsave(file.path(dir_figs, "04-dotplot-markers.pdf"),
+       p_dot, width = 10, height = 8, device = cairo_pdf)
+cat("saved: 04-dotplot-markers.pdf\n")
+```
+
+------------------------------------------------------------------------
+
+# cell proportion comparison (thesis Figure 5, panel A)
+
+-   panel B (malignant cell proportion by dataset) gets added later in script 06, once the CopyKAT calls exist
+
+```{r}
+#| label: figure-proportions
+ 
+prop_df <- as.data.frame(table(seu$dataset, seu$cell_type))
+colnames(prop_df) <- c("dataset", "cell_type", "n")
+ 
+prop_df <- prop_df |>
+  group_by(dataset) |>
+  mutate(pct = n / sum(n) * 100) |>
+  ungroup()
+ 
+p_prop <- ggplot(prop_df, aes(x = dataset, y = pct, fill = cell_type)) +
+  geom_col(position = "stack") +
+  scale_fill_manual(values = cell_colours) +
+  labs(title = "cell type composition by dataset",
+       x = NULL, y = "percentage of cells", fill = "cell type") +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ 
+ggsave(file.path(dir_figs, "04-cell-proportions.pdf"),
+       p_prop, width = 8, height = 6, device = cairo_pdf)
+cat("saved: 04-cell-proportions.pdf\n")
+```
+
+------------------------------------------------------------------------
+
+# t cell exhaustion feature plots (thesis Figure 9, panel A)
+
+-   panels B (CD8+/CD8- checkpoint dot plot) and C (CD8 status UMAP) come from a later script, once the CD8 status subsetting has been done
+-   `order = TRUE` plots the highest-expressing cells last (i.e. on top), and `min.cutoff = "q5"` clips off the bottom 5% of values — without these two, the sparse checkpoint gene signal gets buried under a wash of near-zero background dots
+-   colour scale is a custom grey-to-red-to-blue diverging gradient rather than Seurat's default grey-to-blue — makes the low/mid/high expression bands easier to tell apart at a glance
+
+```{r}
+#| label: figure-exhaustion
+ 
+exhaustion_genes <- c("PDCD1", "HAVCR2", "LAG3", "TIGIT", "CD8A", "CD3E")
+present <- exhaustion_genes[exhaustion_genes %in% rownames(seu)]
+cat("exhaustion markers found:", paste(present, collapse = ", "), "\n")
+ 
+p_feat <- FeaturePlot(seu, features = present, reduction = "umap.harmony",
+                      ncol = 3, pt.size = 0.5,
+                      order = TRUE, min.cutoff = "q5",
+                      raster = TRUE, raster.dpi = c(300, 300)) &
+  scale_colour_gradientn(colours = c("lightgrey", "#D73027", "#FC8D59", "#FEE08B", "#91BFDB", "#4575B4")) &
+  theme_classic(base_size = 10)
+ 
+ggsave(file.path(dir_figs, "04-feature-exhaustion-markers.pdf"),
+       p_feat, width = 15, height = 10, device = cairo_pdf)
+cat("saved: 04-feature-exhaustion-markers.pdf\n")
+```
+
+------------------------------------------------------------------------
+
+# heatmap of top markers per cell type (thesis Figure 6)
+
+-   top 3 marker genes per cell type, 500 cells per type downsampled for rendering so the pdf isn't enormous
+-   built with pheatmap rather than Seurat's DoHeatmap(), which has a rendering bug in Seurat v5 — instead this pulls the scaled expression matrix out directly and plots it manually, which also gives more control over cell/column ordering than DoHeatmap did anyway
+
+```{r}
+#| label: figure-heatmap
+ 
+Idents(seu) <- "cell_type"
+ 
+top_markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.25,
+                               logfc.threshold = 0.5, max.cells.per.ident = 500,
+                               verbose = FALSE)
+cat("total markers found:", nrow(top_markers), "\n")
+ 
+top3 <- top_markers |>
+  group_by(cluster) |>
+  slice_max(avg_log2FC, n = 3) |>
+  ungroup()
+ 
+seu_small <- subset(seu, downsample = 500)
+seu_small <- ScaleData(seu_small, features = unique(top3$gene))
+ 
+# ordering cells by cell_type first so the heatmap reads as clean blocks
+# rather than a shuffled mess of columns
+cell_order <- order(seu_small$cell_type)
+heat_mat   <- GetAssayData(seu_small, layer = "scale.data")[unique(top3$gene), cell_order]
+ 
+# annotation strip along the top of the heatmap showing which cell type
+# each column (cell) belongs to, using the same colours as every other
+# cell-type plot in this script
+ann_col <- data.frame(cell_type = seu_small$cell_type[cell_order])
+rownames(ann_col) <- colnames(heat_mat)
+ 
+pheatmap(
+  heat_mat,
+  cluster_rows      = FALSE,
+  cluster_cols      = FALSE,
+  show_colnames     = FALSE,
+  annotation_col    = ann_col,
+  annotation_colors = list(cell_type = cell_colours),
+  color             = colorRampPalette(c("navy", "white", "firebrick3"))(100),
+  main              = "Top 3 marker genes per cell type",
+  fontsize_row      = 8,
+  filename          = file.path(dir_figs, "04-heatmap-top-markers.pdf"),
+  width             = 14,
+  height            = 8
+)
+cat("saved: 04-heatmap-top-markers.pdf\n")
+ 
+write_csv(top_markers, file.path(dir_tables, "04-all-markers.csv"))
+cat("saved: 04-all-markers.csv\n")
+ 
+rm(seu_small); gc()
+```
+
+------------------------------------------------------------------------
+
+# save final object
+
+-   this checkpoint is what everything downstream (CopyKAT prep, GO enrichment, CellChat) reads from, so it needs to happen after every column added above
+
+```{r}
+#| label: save-final
+ 
+write_rds(seu, file.path(dir_checkpoints, "04-merged-annotated.rds"))
+cat("saved: 04-merged-annotated.rds\n")
+cat("analysis complete:", ncol(seu), "cells,", nrow(seu), "genes\n")
+cat("reductions:", paste(names(seu@reductions), collapse = ", "), "\n")
+cat("cell types:", length(unique(seu$cell_type)), "\n")
+```
+
+------------------------------------------------------------------------
+
+# qc summary
+
+-   pulls the raw/post-QC counts back out of the earlier checkpoints just to put them side by side in one table for the thesis, rather than digging through three separate script outputs
+
+```{r}
+#| label: qc-summary
+ 
+library(knitr)
+ 
+lu_raw  <- read_rds(file.path(dir_checkpoints, "01-seu-raw.rds"))
+lu_qc   <- read_rds(file.path(dir_checkpoints, "01-seu-qc.rds"))
+sh_raw  <- read_rds(file.path(dir_checkpoints, "02-seu-raw.rds"))
+sh_qc   <- read_rds(file.path(dir_checkpoints, "02-seu-qc.rds"))
+ch_raw  <- read_rds(file.path(dir_checkpoints, "03-seu-raw.rds"))
+ch_qc   <- read_rds(file.path(dir_checkpoints, "03-seu-qc.rds"))
+ 
+qc_summary <- tribble(
+  ~dataset,    ~stage,              ~cells,
+  "GSE149614", "raw",               ncol(lu_raw),
+  "GSE149614", "after qc",          ncol(lu_qc),
+  "GSE156625", "raw",               ncol(sh_raw),
+  "GSE156625", "after qc",          ncol(sh_qc),
+  "GSE166635", "raw",               ncol(ch_raw),
+  "GSE166635", "after qc",          ncol(ch_qc),
+  "merged",    "integrated",        ncol(seu)
+)
+ 
+qc_summary |>
+  kable(col.names = c("dataset", "stage", "cells"),
+        format.args = list(big.mark = ","))
+ 
+write_csv(qc_summary, file.path(dir_tables, "04-qc-summary.csv"))
+cat("saved: 04-qc-summary.csv\n")
+```
+
+------------------------------------------------------------------------
+
+# session info
+
+-   keeping this at the end of every script for reproducibility — records exact package versions in case something behaves differently after an update
+
+```{r}
+#| label: session-info
+ 
+sessionInfo()
+```

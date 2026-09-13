@@ -1,0 +1,8 @@
+read/
+write/checkpoints/*.rds
+write/copykat/
+write/figures/
+logs/
+.Rproj.user/
+.Rhistory
+*.Rout
